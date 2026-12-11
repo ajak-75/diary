@@ -1,7 +1,8 @@
 /* Ajak — app.js
    일상과 생각을 가볍게 나누는 스레드형 다이어리 앱. UI는 접속한 기기 언어를 자동으로 따른다
    (사전은 i18n.js, 내장하지 않은 언어는 실행 중 번역·캐시한다).
-   글은 localStorage(diary.v1)에, 사진·영상은 IndexedDB(diary.media)에 저장한다. */
+   글은 Supabase(ajak_diaries)에서 함께 읽고, 로그인하면 그곳에 쓴다.
+   로그인하지 않았을 때는 예전처럼 localStorage(diary.v1)에, 사진·영상은 IndexedDB(diary.media)에 저장한다. */
 
 (() => {
 'use strict';
@@ -353,7 +354,470 @@ function save(d){
   }
 }
 
-function findPost(id){ return state.diaries.find(p => p.id === id) || null; }
+
+/* ---------- 공유 피드 (Supabase) ----------
+   홈 피드는 서버(ajak_diaries)에서 함께 읽어 온다. 로그인하면 그곳에 쓰고,
+   댓글·좋아요도 서버에 남긴다. CDN이 막히면 sb()가 null을 돌려주고
+   앱은 그대로 기기 안에서만 동작한다. */
+const SB_URL = 'https://uueoscrzsypdgljelghf.supabase.co';
+const SB_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InV1ZW9zY3J6c3lwZGdsamVsZ2hmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY4MzEwNjYsImV4cCI6MjExMjQwNzA2Nn0.1tAC2isKE66s7FLdycLBckBG8NKXcW1qM7gw408dCvw';
+const SB_BUCKET = 'komi-media';
+const SB_MAX_BYTES = 15 * 1024 * 1024;
+const MIGRATED_KEY = 'ajak.migratedIds';
+
+let serverPosts = [];
+let serverLoaded = false;
+let serverFailed = false;
+let serverLoading = false;
+let authUser = null;
+let likedServer = new Set();
+let serverLikeCounts = {};
+let commentsLoaded = new Set();
+let migratedIds = new Set();
+let migrating = false;
+
+function sb(){
+  try {
+    if (window.supabase && typeof window.supabase.createClient === 'function') {
+      if (!sb._client) sb._client = window.supabase.createClient(SB_URL, SB_ANON_KEY);
+      return sb._client;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function isVideoURL(src){
+  return /\.(mp4|webm|mov|m4v)(\?|$)/i.test(String(src || ''));
+}
+
+function uuidStr(){
+  try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+  return 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
+function extForBlob(blob, kind){
+  const ty = String((blob && blob.type) || '').toLowerCase();
+  if (/jpeg|jpg/.test(ty)) return 'jpg';
+  if (/png/.test(ty)) return 'png';
+  if (/webp/.test(ty)) return 'webp';
+  if (/gif/.test(ty)) return 'gif';
+  if (/webm/.test(ty)) return 'webm';
+  if (/quicktime/.test(ty)) return 'mov';
+  if (/mp4/.test(ty)) return 'mp4';
+  return kind === 'video' ? 'mp4' : 'jpg';
+}
+
+/* 서버 행 → 화면용 글. 좋아요 수는 ajak_likes 행에서 세고(표의 likes_count는
+   남의 글에서 RLS 때문에 못 고쳐서, 화면에 쓰지 않는다). */
+function serverRowToPost(r){
+  const media = Array.isArray(r.media_urls) ? r.media_urls : [];
+  const items = media.filter(u => typeof u === 'string' && u).slice(0, MAX_MEDIA)
+    .map(u => ({ url: u, kind: isVideoURL(u) ? 'video' : 'image' }));
+  return {
+    id: r.id, nick: r.nick || t('meDefault'), handle: r.handle || '@me', avatar: r.avatar_url || null,
+    body: r.text || '', tags: Array.isArray(r.tags) ? r.tags : [], media: items, translations: {},
+    mine: !!(authUser && r.user_id && r.user_id === authUser.id), verified: false,
+    ts: r.created_at ? Date.parse(r.created_at) || Date.now() : Date.now(),
+    likes: serverLikeCounts[r.id] || 0, liked: likedServer.has(r.id),
+    reposts: 0, reposted: false, comments: [], server: true, serverUserId: r.user_id || null,
+    editedAt: r.edited ? (r.updated_at ? Date.parse(r.updated_at) || Date.now() : Date.now()) : null,
+  };
+}
+
+/* 서버 글 + 아직 안 옮긴 내 글. 옮긴 내 글은 서버 사본이 도착하면 숨긴다. */
+function allPosts(){
+  const local = state.diaries.filter(p => {
+    if (!p || p.server) return false;
+    if (serverLoaded && migratedIds.has(p.id)) {
+      return !serverPosts.some(s => s.id === p.id);
+    }
+    return true;
+  });
+  return serverPosts.concat(local).sort((a, b) => b.ts - a.ts);
+}
+
+function feedLoading(){ return !serverLoaded && !serverFailed; }
+
+function findPost(id){ return allPosts().find(p => p.id === id) || null; }
+
+async function loadServerFeed(){
+  const client = sb();
+  if (!client) { serverFailed = true; return; }
+  if (serverLoading) return;
+  serverLoading = true;
+  try {
+    const { data, error } = await client.from('ajak_diaries')
+      .select('id,user_id,nick,handle,avatar_url,text,tags,media_urls,likes_count,edited,created_at,updated_at')
+      .order('created_at', { ascending: false }).limit(60);
+    if (error) throw error;
+    /* 이미 열어 본 댓글은 다시 불러오지 않도록, 새 목록에 그대로 옮긴다 */
+    const oldComments = new Map();
+    serverPosts.forEach(p => { if (commentsLoaded.has(p.id) && p.comments && p.comments.length) oldComments.set(p.id, p.comments); });
+    serverPosts = (data || []).map(serverRowToPost);
+    oldComments.forEach((c, id) => { const p = serverPosts.find(x => x.id === id); if (p) p.comments = c; });
+    serverLoaded = true; serverFailed = false;
+    await loadLikeCounts();
+    await loadUserLikes();
+    serverPosts.forEach(p => { p.likes = serverLikeCounts[p.id] || 0; p.liked = likedServer.has(p.id); });
+  } catch (e) {
+    serverFailed = true;
+  } finally {
+    serverLoading = false;
+  }
+  render();
+  ensureMedia();
+  if (deepLinkedId) {
+    requestAnimationFrame(() => {
+      const el = document.getElementById('p-' + deepLinkedId);
+      if (el) el.scrollIntoView({ block: 'center' });
+    });
+  }
+}
+
+async function loadLikeCounts(){
+  const client = sb();
+  if (!client || !serverPosts.length) return;
+  try {
+    const ids = serverPosts.map(p => p.id);
+    const { data, error } = await client.from('ajak_likes').select('ajak_diary_id').in('ajak_diary_id', ids);
+    if (error) throw error;
+    const counts = {};
+    (data || []).forEach(r => { counts[r.ajak_diary_id] = (counts[r.ajak_diary_id] || 0) + 1; });
+    serverLikeCounts = counts;
+  } catch (e) { /* likes_count로 받쳐 두지 않고 0으로 둔다 */ }
+}
+
+async function loadUserLikes(){
+  const client = sb();
+  if (!client || !authUser) return;
+  try {
+    const { data, error } = await client.from('ajak_likes').select('ajak_diary_id').eq('user_id', authUser.id);
+    if (error) throw error;
+    likedServer = new Set((data || []).map(r => r.ajak_diary_id));
+  } catch (e) {}
+}
+
+/* ---------- 로그인 (Google) ---------- */
+async function initAuth(){
+  const client = sb();
+  if (!client) return;
+  try {
+    const { data } = await client.auth.getSession();
+    setAuthUser(data && data.session ? data.session.user : null);
+    client.auth.onAuthStateChange((_event, session) => {
+      setAuthUser(session ? session.user : null);
+    });
+  } catch (e) {}
+}
+
+function setAuthUser(user){
+  const was = authUser ? authUser.id : null;
+  authUser = user || null;
+  if (authUser) {
+    serverPosts.forEach(p => { p.mine = !!(p.serverUserId && p.serverUserId === authUser.id); });
+    upsertProfile().catch(() => {});
+    migrateLocalPosts().catch(() => {});
+    loadUserLikes().then(() => {
+      serverPosts.forEach(p => { p.liked = likedServer.has(p.id); });
+      if (currentView === 'home' || currentView === 'me') render();
+    });
+  } else {
+    serverPosts.forEach(p => { p.mine = false; p.liked = false; });
+    likedServer = new Set();
+  }
+  if (was !== (authUser ? authUser.id : null)) render();
+}
+
+async function upsertProfile(){
+  const client = sb();
+  if (!client || !authUser) return;
+  try {
+    await client.from('ajak_profiles').upsert({
+      id: authUser.id, nick: state.me.nick, handle: state.me.handle,
+      bio: state.me.bio || null, avatar_url: null, updated_at: new Date().toISOString(),
+    }, { onConflict: 'id' });
+  } catch (e) {}
+}
+
+async function signInGoogle(){
+  const client = sb();
+  if (!client) { toast(t('loginNotReady')); return; }
+  try {
+    const { error } = await client.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: PAGE_URL } });
+    if (error) throw error;
+  } catch (e) { toast(t('loginNotReady')); }
+}
+
+async function signOut(){
+  const client = sb();
+  if (!client) return;
+  try { await client.auth.signOut(); } catch (e) {}
+  setAuthUser(null);
+}
+
+function authRowHTML(){
+  if (authUser) {
+    return '<button type="button" class="promise-row" data-auth-logout="1">'
+      + '<span class="promise-row-ico" aria-hidden="true">\u{1F513}</span>'
+      + '<span class="promise-row-copy"><b>' + esc(t('loggedInAs')) + '</b><span>' + esc(t('logout')) + '</span></span>'
+      + '<span class="promise-row-go" aria-hidden="true">\u203a</span></button>';
+  }
+  return '<button type="button" class="promise-row" data-auth-login="1">'
+    + '<span class="promise-row-ico" aria-hidden="true">G</span>'
+    + '<span class="promise-row-copy"><b>' + esc(t('loginGoogle')) + '</b><span>' + esc(t('loginGoogleSub')) + '</span></span>'
+    + '<span class="promise-row-go" aria-hidden="true">\u203a</span></button>';
+}
+
+/* ---------- 서버에 글 올리기 ---------- */
+async function uploadDraftMedia(){
+  const client = sb();
+  if (!client || !authUser) return [];
+  const urls = [];
+  for (const m of draftMedia) {
+    if (!m.blob) continue;
+    if (m.blob.size > SB_MAX_BYTES) continue;
+    const ext = extForBlob(m.blob, m.kind);
+    const path = 'ajak/' + authUser.id + '/' + uuidStr() + '.' + ext;
+    try {
+      const { error } = await client.storage.from(SB_BUCKET).upload(path, m.blob, {
+        contentType: m.blob.type || (m.kind === 'video' ? 'video/mp4' : 'image/jpeg'), upsert: false,
+      });
+      if (error) throw error;
+      const { data } = client.storage.from(SB_BUCKET).getPublicUrl(path);
+      if (data && data.publicUrl) urls.push(data.publicUrl);
+    } catch (e) { /* 이 파일만 건너뛰고 나머지는 올린다 */ }
+  }
+  return urls;
+}
+
+async function submitServerPost(body, tags){
+  setComposeBusy(true);
+  let mediaUrls = [];
+  try { mediaUrls = await uploadDraftMedia(); } catch (e) { mediaUrls = []; }
+  const id = uuidStr();
+  const client = sb();
+  try {
+    const { error } = await client.from('ajak_diaries').insert({
+      id, user_id: authUser.id, nick: state.me.nick, handle: state.me.handle,
+      text: body, tags, media_urls: mediaUrls, sticker: 0,
+    });
+    if (error) throw error;
+    /* 기기 안에도 사본을 남긴다 — 서버 사본이 도착하면 화면에서 숨긴다 */
+    const p = {
+      id, nick: state.me.nick, handle: state.me.handle, avatar: null,
+      body, tags, media: [], translations: {}, mine: true, verified: false,
+      ts: Date.now(), likes: 0, liked: false, reposts: 0, reposted: false, comments: [], server: false,
+    };
+    if (mediaUrls.length) p.photos = mediaUrls.slice();
+    state.diaries.unshift(p);
+    save(state);
+    migratedIds.add(id);
+    saveMigratedIds();
+    draftMedia = [];
+    editPostId = null;
+    closeSheet($('#composeSheet'));
+    toast(t('postedShared'));
+    if (state.filterTag && !tags.includes(state.filterTag)) state.filterTag = null;
+    await loadServerFeed();
+    go('home', true);
+  } catch (e) {
+    toast(t('postFail'));
+  } finally {
+    setComposeBusy(false);
+  }
+}
+
+async function submitServerEdit(p, body, tags){
+  const client = sb();
+  setComposeBusy(true);
+  try {
+    const { error } = await client.from('ajak_diaries')
+      .update({ text: body, tags, nick: state.me.nick, edited: true }).eq('id', p.id);
+    if (error) throw error;
+    p.body = body; p.tags = tags; p.nick = state.me.nick; p.editedAt = Date.now();
+    p.translations = {};
+    delete trState[p.id];
+    Array.from(trCache.keys()).forEach(k => { if (k.indexOf(p.id + '|') === 0) trCache.delete(k); });
+    const local = state.diaries.find(x => x.id === p.id);
+    if (local) { local.body = body; local.tags = tags; local.nick = state.me.nick; local.editedAt = Date.now(); }
+    save(state);
+    draftMedia = [];
+    editPostId = null;
+    closeSheet($('#composeSheet'));
+    toast(t('savedPost'));
+    if (state.filterTag && !tags.includes(state.filterTag)) state.filterTag = null;
+    render();
+  } catch (e) {
+    toast(t('editFail'));
+  } finally {
+    setComposeBusy(false);
+  }
+}
+
+async function deleteServerPost(p){
+  const client = sb();
+  if (!client || !authUser) return;
+  try {
+    const { error } = await client.from('ajak_diaries').delete().eq('id', p.id);
+    if (error) throw error;
+    serverPosts = serverPosts.filter(x => x.id !== p.id);
+    state.diaries = state.diaries.filter(x => x.id !== p.id);
+    migratedIds.delete(p.id); saveMigratedIds();
+    delete trState[p.id];
+    openComments.delete(p.id);
+    save(state); render(); toast(t('deleted'));
+  } catch (e) {
+    toast(t('deleteFail'));
+  }
+}
+
+/* ---------- 서버 좋아요 ---------- */
+async function toggleServerLike(p){
+  const client = sb();
+  if (!client || !authUser) {
+    /* 로그인 안 했으면 이 기기에서만 하트만 바뀐다 */
+    p.liked = !p.liked;
+    p.likes = Math.max(0, (p.likes || 0) + (p.liked ? 1 : -1));
+    render();
+    return;
+  }
+  const wasLiked = p.liked;
+  p.liked = !wasLiked;
+  p.likes = Math.max(0, (p.likes || 0) + (p.liked ? 1 : -1));
+  render();
+  try {
+    if (p.liked) {
+      const { error } = await client.from('ajak_likes').insert({ ajak_diary_id: p.id, user_id: authUser.id });
+      if (error) throw error;
+      likedServer.add(p.id);
+    } else {
+      const { error } = await client.from('ajak_likes').delete().eq('ajak_diary_id', p.id).eq('user_id', authUser.id);
+      if (error) throw error;
+      likedServer.delete(p.id);
+    }
+  } catch (e) {
+    p.liked = wasLiked;
+    p.likes = Math.max(0, (p.likes || 0) + (wasLiked ? 1 : -1));
+    render();
+    toast(t('likeFail'));
+  }
+}
+
+/* ---------- 서버 댓글 ---------- */
+async function loadServerComments(p){
+  const client = sb();
+  if (!client) return;
+  commentsLoaded.add(p.id);
+  try {
+    const { data, error } = await client.from('ajak_comments')
+      .select('id,nick,handle,text,created_at').eq('ajak_diary_id', p.id).order('created_at', { ascending: true });
+    if (error) throw error;
+    p.comments = (data || []).map(c => ({
+      id: c.id, nick: c.nick || t('meDefault'), handle: c.handle || '',
+      text: c.text || '', ts: c.created_at ? Date.parse(c.created_at) || Date.now() : Date.now(),
+    }));
+    render();
+  } catch (e) {
+    commentsLoaded.delete(p.id);
+  }
+}
+
+async function postServerComment(p, form, inp, text){
+  const client = sb();
+  if (!client || !authUser) { toast(t('loginNeeded')); return; }
+  const row = { id: uuidStr(), ajak_diary_id: p.id, user_id: authUser.id, nick: state.me.nick, handle: state.me.handle, text };
+  try {
+    const { error } = await client.from('ajak_comments').insert(row);
+    if (error) throw error;
+    p.comments.push({ id: row.id, nick: row.nick, handle: row.handle, text, ts: Date.now() });
+    inp.value = '';
+    render();
+  } catch (e) {
+    /* 쓴 글은 입력창에 그대로 두고, 솔직하게 알린다 */
+    toast(t('commentFail'));
+  }
+}
+
+async function deleteServerComment(p, cid){
+  const client = sb();
+  if (!client || !authUser) return;
+  try {
+    const { error } = await client.from('ajak_comments').delete().eq('id', cid);
+    if (error) throw error;
+    p.comments = p.comments.filter(c => c.id !== cid);
+    save(state); render();
+  } catch (e) {
+    toast(t('commentFail'));
+  }
+}
+
+/* ---------- 로그인하면 기기 안 글을 서버로 옮기기 ---------- */
+function loadMigratedIds(){
+  try {
+    const raw = JSON.parse(localStorage.getItem(MIGRATED_KEY) || '[]');
+    if (Array.isArray(raw)) migratedIds = new Set(raw.filter(x => typeof x === 'string'));
+  } catch (e) { migratedIds = new Set(); }
+}
+
+function saveMigratedIds(){
+  try { localStorage.setItem(MIGRATED_KEY, JSON.stringify(Array.from(migratedIds))); } catch (e) {}
+}
+
+async function migrateLocalPosts(){
+  const client = sb();
+  if (!client || !authUser) return;
+  if (migrating) return;
+  migrating = true;
+  const mine = state.diaries.filter(p => p.mine && !p.server && !migratedIds.has(p.id));
+  if (!mine.length) { migrating = false; return; }
+  let migratedAny = false;
+  for (const p of mine) {
+    try {
+      const urls = [];
+      let tooBig = false;
+      const items = [];
+      if (Array.isArray(p.media)) p.media.forEach(m => { if (m && m.id) items.push(m); });
+      for (const m of items) {
+        const rec = await mediaGet(m.id).catch(() => null);
+        if (!rec || !rec.blob) continue;
+        if (rec.blob.size > SB_MAX_BYTES) { tooBig = true; break; }
+        const ext = extForBlob(rec.blob, m.kind);
+        const path = 'ajak/' + authUser.id + '/' + uuidStr() + '.' + ext;
+        const { error } = await client.storage.from(SB_BUCKET).upload(path, rec.blob, {
+          contentType: rec.blob.type || (m.kind === 'video' ? 'video/mp4' : 'image/jpeg'), upsert: false,
+        });
+        if (error) throw error;
+        const { data } = client.storage.from(SB_BUCKET).getPublicUrl(path);
+        if (data && data.publicUrl) urls.push(data.publicUrl);
+      }
+      if (!tooBig && Array.isArray(p.photos)) {
+        for (const src of p.photos) {
+          if (typeof src !== 'string' || src.indexOf('data:') !== 0) continue;
+          const blob = await (await fetch(src)).blob().catch(() => null);
+          if (!blob) continue;
+          if (blob.size > SB_MAX_BYTES) { tooBig = true; break; }
+          const path = 'ajak/' + authUser.id + '/' + uuidStr() + '.jpg';
+          const { error } = await client.storage.from(SB_BUCKET).upload(path, blob, { contentType: 'image/jpeg', upsert: false });
+          if (error) throw error;
+          const { data } = client.storage.from(SB_BUCKET).getPublicUrl(path);
+          if (data && data.publicUrl) urls.push(data.publicUrl);
+        }
+      }
+      if (tooBig) continue; /* 15MB가 넘는 글은 기기에 두고 다음 로그인 때 다시 시도한다 */
+      const { error } = await client.from('ajak_diaries').insert({
+        id: p.id, user_id: authUser.id, nick: p.nick, handle: p.handle,
+        text: p.body, tags: p.tags || [], media_urls: urls, sticker: 0,
+      });
+      if (error) throw error;
+      migratedIds.add(p.id);
+      migratedAny = true;
+    } catch (e) { /* 실패한 글은 기기에 두고 다음 로그인 때 다시 시도한다 */ }
+  }
+  saveMigratedIds();
+  if (migratedAny) await loadServerFeed();
+  migrating = false;
+}
+
 
 /* ---------- comments ---------- */
 function addComment(pid, text){
@@ -364,6 +828,7 @@ function addComment(pid, text){
 
 function deleteComment(pid, cid){
   const p = findPost(pid); if (!p) return;
+  if (p.server) { deleteServerComment(p, cid); return; }
   p.comments = p.comments.filter(c => c.id !== cid);
   save(state); render();
 }
@@ -626,6 +1091,11 @@ function saveProfile(){
   state.me.nick = nick;
   state.me.bio = bio;
   state.me.avatar = profileDraftAvatar || null;
+  if (authUser && sb()) {
+    serverPosts.forEach(p => { if (p.mine) p.nick = nick; });
+    sb().from('ajak_diaries').update({ nick }).eq('user_id', authUser.id).then(() => {}).catch(() => {});
+    upsertProfile().catch(() => {});
+  }
   const handle = state.me.handle;
   state.diaries.forEach(p => {
     if (p.mine) p.nick = nick;
@@ -673,6 +1143,8 @@ function syncComposeMode(){
   const title = $('#composeTitle'), submit = $('#composeSubmit');
   if (title) title.textContent = t(editing ? 'editPost' : 'newPost');
   if (submit) submit.textContent = t(editing ? 'save' : 'publish');
+  const hint = $('#composeHint');
+  if (hint) hint.textContent = t(authUser ? 'sharedHint' : 'composeHint');
 }
 
 function openEditPost(p){
@@ -820,6 +1292,7 @@ async function submitPost(){
   if (bad) { showComposeWarn(bad.kind); return; }
   hideComposeWarn();
   const tags = parseTags($('#tagInput').value);
+  if (authUser && sb()) { await submitServerPost(body, tags); return; }
   setComposeBusy(true);
   let media = [];
   try { media = await storeDraftMedia(draftMedia); } catch (e) { media = []; }
@@ -852,6 +1325,7 @@ async function submitEdit(){
   if (bad) { showComposeWarn(bad.kind); return; }
   hideComposeWarn();
   const tags = parseTags($('#tagInput').value);
+  if (p.server) { await submitServerEdit(p, body, tags); return; }
   setComposeBusy(true);
   const kept = new Set(draftMedia.filter(m => m.id).map(m => m.id));
   const dropped = (Array.isArray(p.media) ? p.media : []).filter(m => m && m.id && !kept.has(m.id));
@@ -937,7 +1411,7 @@ let currentView = 'home';
 let deepLinkedId = null;
 
 function visiblePosts(){
-  let list = state.diaries.slice();
+  let list = allPosts();
   if (currentView === 'search') {
     const q = (state.searchQuery || '').trim().toLowerCase();
     const tag = state.filterTag;
@@ -1006,6 +1480,7 @@ function postMediaItems(p){
   const items = [];
   if (Array.isArray(p.media) && p.media.length) {
     p.media.slice(0, MAX_MEDIA).forEach(m => {
+      if (m.url) { items.push({ kind: m.kind || 'image', url: m.url, id: m.id || '' }); return; }
       const hit = m.id ? mediaURLs.get(m.id) : null;
       items.push({ kind: m.kind || 'image', url: hit ? hit.url : null, id: m.id || '' });
     });
@@ -1245,7 +1720,8 @@ function renderMain(){
   if (v === 'home') {
     const posts = visiblePosts();
     main.innerHTML = '<div class="feed-head-pad"></div>'
-      + (posts.length ? posts.map(postHTML).join('') : emptyHomeHTML());
+      + (serverFailed ? '<div class="filter-note">' + esc(t('sharedOffline')) + '</div>' : '')
+      + (posts.length ? posts.map(postHTML).join('') : (feedLoading() ? emptyHTML(t('loadingFeed')) : emptyHomeHTML()));
     return;
   }
   if (v === 'search') {
@@ -1270,8 +1746,8 @@ function renderMain(){
     return;
   }
   if (v === 'me') {
-    const mine = state.diaries.filter(p => p.mine).length;
-    const liked = state.diaries.filter(p => p.liked).length;
+    const mine = allPosts().filter(p => p.mine).length;
+    const liked = allPosts().filter(p => p.liked).length;
     const isLikes = state.meTab === 'likes';
     const bio = (state.me.bio || '').trim();
     main.innerHTML =
@@ -1288,6 +1764,7 @@ function renderMain(){
       +   '<button class="pill me-card-edit" type="button" data-profile-edit="1">'
       +     ICO.pencil + '<span>' + esc(t('profileEdit')) + '</span></button>'
       + '</section>'
+      + authRowHTML()
       /* 커뮤니티 약속은 피드가 아니라 내 프로필에 있다 */
       + '<button type="button" class="promise-row" data-promise="1" aria-haspopup="dialog">'
       +   '<span class="promise-row-ico" aria-hidden="true">📜</span>'
@@ -1302,7 +1779,7 @@ function renderMain(){
       + '<div class="me-stat"><b>' + mine + '</b><span>' + esc(t('posts')) + '</span></div>'
       + '<div class="me-stat"><b>' + liked + '</b><span>' + esc(t('likes')) + '</span></div>'
       + '</div>'
-      + (visiblePosts().length ? visiblePosts().map(postHTML).join('') : emptyHTML(isLikes ? t('emptyLikes') : t('emptyMine')));
+      + (visiblePosts().length ? visiblePosts().map(postHTML).join('') : (feedLoading() ? emptyHTML(t('loadingFeed')) : emptyHTML(isLikes ? t('emptyLikes') : t('emptyMine'))));
     return;
   }
 }
@@ -1323,7 +1800,7 @@ function searchResultsHTML(){
    아직 아무 태그도 없을 때만 추천 태그가 자리를 채운다. */
 function topTags(){
   const m = new Map();
-  state.diaries.forEach(p => {
+  allPosts().forEach(p => {
     (p.tags || []).forEach(tg => {
       if (!tg) return;
       const e = m.get(tg) || { tag: tg, count: 0, last: 0 };
@@ -1355,6 +1832,12 @@ function onMainClick(e){
 
   const profileBtn = target.closest('[data-profile-edit]');
   if (profileBtn) { openProfileSheet(); return; }
+
+  const authLoginBtn = target.closest('[data-auth-login]');
+  if (authLoginBtn) { signInGoogle(); return; }
+
+  const authLogoutBtn = target.closest('[data-auth-logout]');
+  if (authLogoutBtn) { signOut(); return; }
 
   const promiseBtn = target.closest('[data-promise]');
   if (promiseBtn) { openPromiseSheet(); return; }
@@ -1402,7 +1885,10 @@ function onMainClick(e){
     const p = post ? findPost(post.dataset.pid) : null;
     if (!p) return;
     const act = actBtn.dataset.act;
-    if (act === 'like') { p.liked = !p.liked; p.likes += p.liked ? 1 : -1; if (p.likes < 0) p.likes = 0; save(state); render(); }
+    if (act === 'like') {
+      if (p.server) { toggleServerLike(p); }
+      else { p.liked = !p.liked; p.likes += p.liked ? 1 : -1; if (p.likes < 0) p.likes = 0; save(state); render(); }
+    }
     else if (act === 'repost') { p.reposted = !p.reposted; p.reposts += p.reposted ? 1 : -1; if (p.reposts < 0) p.reposts = 0; save(state); render(); toast(t(p.reposted ? 'reposted' : 'unreposted')); }
     else if (act === 'share') { sharePost(p); }
     else if (act === 'edit') { openEditPost(p); }
@@ -1413,9 +1899,11 @@ function onMainClick(e){
       const inp = box.querySelector('.comment-input');
       inp.focus();
       box.scrollIntoView({ block: 'nearest' });
+      if (p.server && !commentsLoaded.has(p.id)) loadServerComments(p);
     }
     else if (act === 'delete') {
       if (confirm(t('confirmDelete'))) {
+        if (p.server) { deleteServerPost(p); return; }
         (p.media || []).forEach(m => {
           if (!m || !m.id) return;
           mediaDel(m.id);
@@ -1442,6 +1930,8 @@ function onMainSubmit(e){
   const bad = checkText(text);
   if (bad) { showCommentWarn(form, bad.kind); return; }
   clearCommentWarn(form);
+  const post = findPost(pid);
+  if (post && post.server) { postServerComment(post, form, inp, text); return; }
   addComment(pid, text);
 }
 
@@ -1555,8 +2045,11 @@ function boot(){
   loadRuntimeLang();   /* 내장 사전에 없는 언어: 캐시된 번역이 있으면 첫 화면 전에 적용한다 */
   applyStaticI18n();
   load();
+  loadMigratedIds();
   bind();
   updateOnline();
+  initAuth();
+  loadServerFeed();
 
   const dl = readDeepLink();
   if (dl) {
