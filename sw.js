@@ -1,5 +1,5 @@
 /* Ajak — service worker (offline-first shell) */
-const CACHE = 'diary-v7';
+const CACHE = 'diary-v8';
 const SHELL = [
   './',
   './index.html',
